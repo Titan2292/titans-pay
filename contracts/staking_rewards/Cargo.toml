@@ -1,0 +1,17 @@
+[package]
+name = "soroban-staking-rewards"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+soroban-sdk.workspace = true
+sky-moon-scope-math = { path = "../math" }
+sky-moon-scope-error-codes = { path = "../error_codes" }
+emergency_guard = { path = "../emergency_guard" }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }

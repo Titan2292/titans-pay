@@ -1,0 +1,16 @@
+[package]
+name = "liquidity_pool"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+soroban-sdk.workspace = true
+emergency_guard = { path = "../emergency_guard", default-features = false }
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+emergency_guard = { path = "../emergency_guard" }
+proptest = "1.0"

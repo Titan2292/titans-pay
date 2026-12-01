@@ -1,0 +1,1263 @@
+//! Host system resource alarms for issue #592.
+//!
+//! Background tasks that compile and analyse Soroban contracts spike CPU
+//! and memory unpredictably. Without prior warning a saturation event can
+//! OOM-kill the hosting node before anyone notices. This module spawns an
+//! internal tokio task that periodically samples the host's CPU and RAM
+//! usage and triggers a webhook + structured log when either metric
+//! crosses a configured threshold (default 85 %).
+//!
+//! Design notes:
+//!
+//! * **Edge-triggered** — alerts re-fire only when a resource has *cleared*
+//!   the threshold and re-crossed it. Steady-state saturation produces one
+//!   alert, not a flood, so on-call isn't paged into silence.
+//! * **Pure-state evaluator** — the threshold/hysteresis logic lives in
+//!   [`BreachDetector`] and [`SysAlarmEvaluator`], both of which are
+//!   allocation-free and exercised by the `#[cfg(test)]` block below
+//!   without any tokio runtime, network I/O, or `sysinfo` access.
+//! * **Same webhook contract as [`crate::simulation_service`]\u00a0\u00b7 \u00a0`emit_alert`** \u2014 POST a
+//!   JSON body and degrade gracefully to log-only when the URL is unset.
+//! * **Prometheus-friendly** — the latest sample is exposed via
+//!   `host_cpu_usage_percent`, `host_memory_usage_percent`, and
+//!   `process_memory_bytes` gauges that are owned by the consumer's
+//!   [`AppMetrics`] instance.
+//! * **Rate limited** — a resource that oscillates around the threshold
+//!   produces an edge transition on every sample. [`AlertDeduper`] collapses
+//!   those into at most one alert per resource per `dedup_window` (issue #24),
+//!   so on-call is never paged once per sampling interval.
+//!
+//! Configuration is read from environment variables via
+//! [`SysAlarmConfig::from_env`], and the deduplication window can also be
+//! supplied by the application config as `alarm_dedup_window_secs` (see
+//! [`SysAlarmConfig::with_dedup_window_secs`]):
+//!
+//! | Env var                                | Default | Purpose                                |
+//! |----------------------------------------|---------|----------------------------------------|
+//! | `Sky Moon Scope_ALARM_THRESHOLD_PERCENT`    | `85.0`  | Trip threshold (0–100).                 |
+//! | `Sky Moon Scope_ALARM_INTERVAL_SECS`        | `10`    | Sampling cadence.                      |
+//! | `Sky Moon Scope_ALARM_WEBHOOK_URL`          | unset   | POST target for breach/recovery events.|
+//! | `Sky Moon Scope_ALARM_DISABLE`              | `false` | Set `1`/`true` to disable entirely.    |
+//! | `ALARM_DEDUP_WINDOW_SECS`                   | `60`    | Minimum seconds between two alerts for the same resource. `0` disables rate limiting. |
+
+use crate::AppMetrics;
+use reqwest::Client;
+use serde::Serialize;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use sysinfo::{Pid, System};
+use tracing::{debug, error, info, warn};
+
+/// Default alarm threshold, matching the spec from issue #592.
+pub const DEFAULT_THRESHOLD_PERCENT: f64 = 85.0;
+/// Default sampling interval in seconds.
+pub const DEFAULT_INTERVAL_SECS: u64 = 10;
+/// Default deduplication window in seconds (issue #24).
+pub const DEFAULT_DEDUP_WINDOW_SECS: u64 = 60;
+
+/// Maximum HTTP time for a single webhook POST before we abandon it.
+const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Environment variable names (kept in one place to make typos visible
+/// only at one site).
+pub const ENV_THRESHOLD: &str = "Sky Moon Scope_ALARM_THRESHOLD_PERCENT";
+pub const ENV_INTERVAL: &str = "Sky Moon Scope_ALARM_INTERVAL_SECS";
+pub const ENV_WEBHOOK: &str = "Sky Moon Scope_ALARM_WEBHOOK_URL";
+pub const ENV_DISABLE: &str = "Sky Moon Scope_ALARM_DISABLE";
+pub const ENV_INSTANCE_ID: &str = "Sky Moon Scope_INSTANCE_ID";
+/// Deduplication window. This is the same environment variable the
+/// application config maps to `alarm_dedup_window_secs`, so both entry points
+/// (this module's [`SysAlarmConfig::from_env`] and
+/// [`SysAlarmConfig::with_dedup_window_secs`] driven from `Config`) agree on
+/// one name and one default.
+pub const ENV_DEDUP_WINDOW: &str = "ALARM_DEDUP_WINDOW_SECS";
+
+/// Resource names used as deduplication keys. Kept as constants so the
+/// evaluator, the deduper and the webhook payload cannot drift apart.
+pub const RESOURCE_CPU: &str = "cpu";
+pub const RESOURCE_MEMORY: &str = "memory";
+
+/// Confguration for the alarm monitor.
+#[derive(Debug, Clone)]
+pub struct SysAlarmConfig {
+    /// Percentage (0–100) that triggers an alarm.
+    pub threshold_percent: f64,
+    /// How often to sample CPU and RAM usage.
+    pub interval: Duration,
+    /// Webhook URL to POST to on breach / recovery. `None` = log only.
+    pub webhook_url: Option<String>,
+    /// Master switch — `false` short-circuits [`SysAlarmMonitor::spawn`].
+    pub enabled: bool,
+    /// Minimum time between two alerts for the same resource. `Duration::ZERO`
+    /// disables rate limiting, so every edge transition is reported.
+    pub dedup_window: Duration,
+}
+
+impl Default for SysAlarmConfig {
+    fn default() -> Self {
+        Self {
+            threshold_percent: DEFAULT_THRESHOLD_PERCENT,
+            interval: Duration::from_secs(DEFAULT_INTERVAL_SECS),
+            webhook_url: None,
+            enabled: true,
+            dedup_window: Duration::from_secs(DEFAULT_DEDUP_WINDOW_SECS),
+        }
+    }
+}
+
+impl SysAlarmConfig {
+    /// Override the alert deduplication window with the value resolved by the
+    /// application config (`alarm_dedup_window_secs`).
+    ///
+    /// The alarm manager is initialised from this configuration, so the window
+    /// is adjustable per deployment without recompiling — the reason issue #24
+    /// exists: a hardcoded window is either too short (alert storms while a
+    /// resource flaps around the threshold) or too long (recovery alerts are
+    /// swallowed).
+    pub fn with_dedup_window(mut self, window: Duration) -> Self {
+        self.dedup_window = window;
+        self
+    }
+
+    /// Same as [`Self::with_dedup_window`] but takes whole seconds, matching
+    /// the `alarm_dedup_window_secs` config key.
+    pub fn with_dedup_window_secs(mut self, window_secs: u64) -> Self {
+        self.with_dedup_window(Duration::from_secs(window_secs))
+    }
+
+    /// Construct from defaults and overlay environment variables.
+    /// Out-of-range or unparseable env values are logged and ignored,
+    /// keeping current defaults reachable from misconfigured
+    /// deployments.
+    pub fn from_env() -> Self {
+        let mut cfg = Self::default();
+        cfg.apply_env_overrides();
+        cfg
+    }
+
+    /// Mutate in place, reading from `std::env`. Behaves identically to
+    /// [`Self::from_env`] but does not allocate a new struct.
+    pub fn apply_env_overrides(&mut self) {
+        if let Ok(raw) = std::env::var(ENV_THRESHOLD) {
+            self.set_threshold_from_str(&raw);
+        }
+        if let Ok(raw) = std::env::var(ENV_INTERVAL) {
+            self.set_interval_secs_from_str(&raw);
+        }
+        if let Ok(raw) = std::env::var(ENV_WEBHOOK) {
+            self.webhook_url = if raw.trim().is_empty() {
+                None
+            } else {
+                Some(raw)
+            };
+        }
+        if let Ok(raw) = std::env::var(ENV_DISABLE) {
+            let disabled = matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            );
+            self.enabled = !disabled;
+        }
+        if let Ok(raw) = std::env::var(ENV_DEDUP_WINDOW) {
+            self.set_dedup_window_secs_from_str(&raw);
+        }
+    }
+
+    /// Overlay the deduplication window from its environment variable.
+    ///
+    /// Unlike the threshold and the interval there is no lower bound to
+    /// enforce: `0` is a valid, meaningful value that switches rate limiting
+    /// off, and any non-negative integer is accepted. Only values that are not
+    /// a `u64` are rejected, leaving the current setting in place.
+    fn set_dedup_window_secs_from_str(&mut self, raw: &str) {
+        match raw.trim().parse::<u64>() {
+            Ok(value) => self.dedup_window = Duration::from_secs(value),
+            Err(_) => warn!(
+                value = raw,
+                env = %ENV_DEDUP_WINDOW,
+                "Ignoring dedup window: must be a non-negative integer number of seconds"
+            ),
+        }
+    }
+
+    fn set_threshold_from_str(&mut self, raw: &str) {
+        match raw.trim().parse::<f64>() {
+            Ok(value) if (0.0..=100.0).contains(&value) => {
+                self.threshold_percent = value;
+            }
+            Ok(_) => warn!(
+                value = raw,
+                env = %ENV_THRESHOLD,
+                "Ignoring threshold: outside [0, 100] range"
+            ),
+            Err(_) => warn!(
+                value = raw,
+                env = %ENV_THRESHOLD,
+                "Ignoring threshold: not a valid floating point number"
+            ),
+        }
+    }
+
+    fn set_interval_secs_from_str(&mut self, raw: &str) {
+        match raw.trim().parse::<u64>() {
+            Ok(value) if value > 0 => {
+                self.interval = Duration::from_secs(value);
+            }
+            _ => warn!(
+                value = raw,
+                env = %ENV_INTERVAL,
+                "Ignoring interval: must be a positive integer number of seconds"
+            ),
+        }
+    }
+}
+
+/// State for a single resource. We could track entropy across multiple
+/// resources, but each only cares whether the last sample was above or
+/// below the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BreachState {
+    Below,
+    Above,
+}
+
+impl Default for BreachState {
+    fn default() -> Self {
+        Self::Below
+    }
+}
+
+/// Edge transition observed by a [`BreachDetector`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transition {
+    /// Reading crossed `threshold` upward since the previous sample.
+    Triggered,
+    /// Reading dropped below `threshold` since the previous sample.
+    Resolved,
+    /// Reading did not cross `threshold` — no event should be emitted.
+    NoChange,
+}
+
+/// Per-resource stateful threshold detector. Maintains the previous
+/// breach state so identical samples do not produce duplicate
+/// notifications.
+#[derive(Debug, Clone, Default)]
+pub struct BreachDetector {
+    state: BreachState,
+}
+
+impl BreachDetector {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn currently_above(&self) -> bool {
+        matches!(self.state, BreachState::Above)
+    }
+
+    /// Edge-triggered: returns `Triggered` the sample the value first
+    /// crosses `threshold` from below, and `Resolved` when the value
+    /// drops back below. The spec in issue #592 says "exceeds 85 %", so
+    /// `value >= threshold` is treated as a breach — including the
+    /// boundary sample itself.
+    pub fn observe(&mut self, value: f64, threshold: f64) -> Transition {
+        let now_above = value >= threshold;
+        let new_state = if now_above {
+            BreachState::Above
+        } else {
+            BreachState::Below
+        };
+        match (self.state, new_state) {
+            (BreachState::Below, BreachState::Above) => {
+                self.state = BreachState::Above;
+                Transition::Triggered
+            }
+            (BreachState::Above, BreachState::Below) => {
+                self.state = BreachState::Below;
+                Transition::Resolved
+            }
+            _ => Transition::NoChange,
+        }
+    }
+}
+
+/// Combined evaluator for CPU and memory. Used in production by
+/// [`SysAlarmMonitor`] and exercised directly by unit tests.
+#[derive(Debug, Clone, Default)]
+pub struct SysAlarmEvaluator {
+    cpu: BreachDetector,
+    memory: BreachDetector,
+}
+
+impl SysAlarmEvaluator {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn observe_cpu(&mut self, cpu_percent: f64, threshold: f64) -> Transition {
+        self.cpu.observe(cpu_percent, threshold)
+    }
+
+    pub fn observe_memory(&mut self, mem_percent: f64, threshold: f64) -> Transition {
+        self.memory.observe(mem_percent, threshold)
+    }
+
+    pub fn is_cpu_above(&self) -> bool {
+        self.cpu.currently_above()
+    }
+
+    pub fn is_memory_above(&self) -> bool {
+        self.memory.currently_above()
+    }
+}
+
+/// Rate limiter that keeps a flapping resource from paging on every sample.
+///
+/// [`SysAlarmEvaluator`] is edge-triggered, so a resource oscillating around
+/// the threshold emits a `Triggered`/`Resolved` pair every sampling interval.
+/// The deduper turns those into at most one alert per resource per window.
+///
+/// Suppression is applied to breach *and* recovery events on purpose: the
+/// point of the window is to guarantee a maximum page rate per resource, and
+/// forwarding recoveries while dropping breaches would still flood the
+/// channel. The evaluator state itself is not affected, so the next event
+/// after the window reflects the real edge that was crossed.
+///
+/// Deliberately allocation-free apart from one map entry per resource and
+/// free of any tokio or clock dependency — the caller supplies `now`, which
+/// keeps it unit-testable without a runtime.
+#[derive(Debug, Default)]
+pub struct AlertDeduper {
+    /// Last time an alert was emitted for a resource.
+    last_emitted: HashMap<&'static str, Instant>,
+}
+
+impl AlertDeduper {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when an alert for `resource` should be emitted at `now`,
+    /// recording the emission so repeats inside `window` are suppressed.
+    ///
+    /// A zero-length window disables rate limiting entirely.
+    pub fn should_emit(&mut self, resource: &'static str, now: Instant, window: Duration) -> bool {
+        if window.is_zero() {
+            self.last_emitted.insert(resource, now);
+            return true;
+        }
+
+        match self.last_emitted.get(resource) {
+            Some(last) if now.saturating_duration_since(*last) < window => false,
+            _ => {
+                self.last_emitted.insert(resource, now);
+                true
+            }
+        }
+    }
+
+    /// Time left before `resource` may alert again, or `None` when it is not
+    /// currently throttled.
+    pub fn remaining(
+        &self,
+        resource: &'static str,
+        now: Instant,
+        window: Duration,
+    ) -> Option<Duration> {
+        if window.is_zero() {
+            return None;
+        }
+        let last = self.last_emitted.get(resource)?;
+        window.checked_sub(now.saturating_duration_since(*last))
+    }
+}
+
+/// Severity of a [`SysAlarmEvent`].
+///
+/// Resource-threshold alarms are informational (`Warning`); subsystem
+/// failures that need operator attention — a worker pool death-loop, a
+/// poisoned mutex — are raised as `Critical`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlarmSeverity {
+    Warning,
+    Critical,
+}
+
+impl Default for AlarmSeverity {
+    fn default() -> Self {
+        Self::Warning
+    }
+}
+
+/// JSON payload posted to the webhook on threshold events. Kept stable
+/// for downstream scrapers / pagers.
+#[derive(Debug, Clone, Serialize)]
+pub struct SysAlarmEvent {
+    /// Alarm kind, e.g. `"threshold_breach"`, `"threshold_recovered"`,
+    /// or a subsystem-specific name such as `"fee_store_write_failed"`.
+    pub event: &'static str,
+    /// Emitting subsystem, e.g. `"cpu"`, `"memory"`, or `"fee_collector"`.
+    pub resource: &'static str,
+    /// Alarm severity. Defaults to `Warning` for resource-threshold events.
+    #[serde(default)]
+    pub severity: AlarmSeverity,
+    /// Free-form human-readable detail, e.g. the consecutive failure count
+    /// that tripped a worker-pool death-loop alarm. Empty for resource
+    /// threshold events.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+    pub value_percent: f64,
+    pub threshold_percent: f64,
+    pub process_memory_bytes: u64,
+    pub total_memory_bytes: u64,
+    pub pid: u32,
+    pub node_id: Option<String>,
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    /// Severity of the event. Defaults to [`AlarmSeverity::Warning`] for
+    /// the sampling monitor's breach/recovery events; ad-hoc callers set
+    /// it explicitly via [`emit_ad_hoc_alarm`].
+    #[serde(default)]
+    pub severity: AlarmSeverity,
+    /// Optional human-readable detail for ad-hoc alarms. `None` for the
+    /// sampling monitor's threshold events.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+/// Background tokio task that owns the `sysinfo::System` handle. Spawn
+/// it once at startup and forget about it — it exits only when the
+/// tokio runtime shuts down.
+pub struct SysAlarmMonitor {
+    config: SysAlarmConfig,
+    metrics: Option<Arc<AppMetrics>>,
+}
+
+impl SysAlarmMonitor {
+    pub fn new(config: SysAlarmConfig) -> Self {
+        Self {
+            config,
+            metrics: None,
+        }
+    }
+
+    /// Hook the monitor into the shared Prometheus registry so external
+    /// scrapers can see host-level samples alongside application
+    /// metrics.
+    pub fn with_metrics(mut self, metrics: Arc<AppMetrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
+    }
+
+    /// Spawn the background loop. Returns `None` if the monitor is
+    /// disabled, which removes the branch from the parent startup code
+    /// entirely.
+    pub fn spawn(self) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.config.enabled {
+            info!(
+                threshold_percent = self.config.threshold_percent,
+                "SysAlarmMonitor disabled via {env}",
+                env = ENV_DISABLE
+            );
+            return None;
+        }
+
+        info!(
+            threshold_percent = self.config.threshold_percent,
+            interval_secs = self.config.interval.as_secs(),
+            dedup_window_secs = self.config.dedup_window.as_secs(),
+            webhook_enabled = self.config.webhook_url.is_some(),
+            pid = std::process::id(),
+            "SysAlarmMonitor starting"
+        );
+
+        let monitor = self;
+        Some(tokio::spawn(async move {
+            monitor.run_loop().await;
+        }))
+    }
+
+    async fn run_loop(&self) {
+        // Use `new_all` so process lookups work without an extra
+        // refresh later. The first refresh below seeds the baseline
+        // sample that `global_cpu_usage` needs to compute its delta.
+        let mut system = System::new_all();
+        system.refresh_cpu_usage();
+
+        let pid = Pid::from_u32(std::process::id());
+        let node_id = std::env::var(ENV_INSTANCE_ID)
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|s| !s.trim().is_empty());
+
+        let mut evaluator = SysAlarmEvaluator::new();
+        // Issue #24: rate limit alerts per resource so a resource oscillating
+        // around the threshold cannot page on every sample.
+        let mut deduper = AlertDeduper::new();
+        let mut interval = tokio::time::interval(self.config.interval);
+        // `tokio::time::interval` fires its first tick immediately
+        // which leaves no time for sysinfo to compute a CPU usage
+        // delta. Wait once so the *first* reading in the loop already
+        // reflects elapsed CPU activity rather than reading 0 %.
+        tokio::time::sleep(self.config.interval).await;
+        system.refresh_cpu_usage();
+        system.refresh_memory();
+
+        // Steady-state loop. We deliberately ignore errors here:
+        // `System::refresh_*` is infallible on sysinfo's stable
+        // versions, but if a future release panics we don't want to
+        // crash the host process — just keep sampling on the next
+        // tick.
+        loop {
+            system.refresh_cpu_usage();
+            system.refresh_memory();
+
+            let cpu_percent = system.global_cpu_usage() as f64;
+            let total_memory = system.total_memory();
+            let used_memory = system.used_memory();
+            let mem_percent = if total_memory > 0 {
+                (used_memory as f64 / total_memory as f64) * 100.0
+            } else {
+                0.0
+            };
+            let process_memory_bytes = system.process(pid).map(|p| p.memory()).unwrap_or(0);
+
+            if let Some(metrics) = self.metrics.as_ref() {
+                metrics
+                    .host_cpu_usage_percent
+                    .with_label_values(&["local"])
+                    .set(cpu_percent);
+                metrics
+                    .host_memory_usage_percent
+                    .with_label_values(&["local"])
+                    .set(mem_percent);
+                metrics
+                    .process_memory_bytes
+                    .with_label_values(&["Sky Moon Scope-core"])
+                    .set(process_memory_bytes as f64);
+            } else {
+                // Even without a metrics sink we still want operators
+                // to see periodic readings in `tracing` output, but at
+                // debug level to avoid flooding info-level logs.
+                tracing::debug!(
+                    cpu_percent,
+                    mem_percent,
+                    process_memory_bytes,
+                    total_memory,
+                    "sysalarm sample"
+                );
+            }
+
+            if evaluator.observe_cpu(cpu_percent, self.config.threshold_percent)
+                != Transition::NoChange
+            {
+                if deduper.should_emit(RESOURCE_CPU, Instant::now(), self.config.dedup_window) {
+                    self.fire_alert(
+                        "cpu",
+                        cpu_percent,
+                        evaluator.is_cpu_above(),
+                        process_memory_bytes,
+                        total_memory,
+                        node_id.as_deref(),
+                    )
+                    .await;
+                } else {
+                    debug!(
+                        resource = RESOURCE_CPU,
+                        window_secs = self.config.dedup_window.as_secs(),
+                        "Suppressing duplicate cpu alarm inside dedup window"
+                    );
+                }
+            }
+
+            if evaluator.observe_memory(mem_percent, self.config.threshold_percent)
+                != Transition::NoChange
+            {
+                if deduper.should_emit(RESOURCE_MEMORY, Instant::now(), self.config.dedup_window) {
+                    self.fire_alert(
+                        "memory",
+                        mem_percent,
+                        evaluator.is_memory_above(),
+                        process_memory_bytes,
+                        total_memory,
+                        node_id.as_deref(),
+                    )
+                    .await;
+                } else {
+                    debug!(
+                        resource = RESOURCE_MEMORY,
+                        window_secs = self.config.dedup_window.as_secs(),
+                        "Suppressing duplicate memory alarm inside dedup window"
+                    );
+                }
+            }
+
+            interval.tick().await;
+        }
+    }
+
+    async fn fire_alert(
+        &self,
+        resource: &'static str,
+        value_percent: f64,
+        currently_above: bool,
+        process_memory_bytes: u64,
+        total_memory_bytes: u64,
+        node_id: Option<&str>,
+    ) {
+        let event = if currently_above {
+            "threshold_breach"
+        } else {
+            "threshold_recovered"
+        };
+
+        if currently_above {
+            warn!(
+                resource,
+                event,
+                value_percent,
+                threshold_percent = self.config.threshold_percent,
+                process_memory_bytes,
+                total_memory_bytes,
+                "Host resource usage breached alarm threshold"
+            );
+        } else {
+            info!(
+                resource,
+                event,
+                value_percent,
+                threshold_percent = self.config.threshold_percent,
+                "Host resource usage recovered below alarm threshold"
+            );
+        }
+
+        let payload = SysAlarmEvent {
+            event,
+            resource,
+            severity: AlarmSeverity::Warning,
+            detail: String::new(),
+            value_percent,
+            threshold_percent: self.config.threshold_percent,
+            process_memory_bytes,
+            total_memory_bytes,
+            pid: std::process::id(),
+            node_id: node_id.map(|s| s.to_string()),
+            timestamp: chrono::Utc::now(),
+            severity: if currently_above {
+                AlarmSeverity::Warning
+            } else {
+                AlarmSeverity::Info
+            },
+            message: None,
+        };
+
+        emit_sys_alarm(self.config.webhook_url.as_deref(), &payload).await;
+    }
+}
+
+/// Emit an ad-hoc alarm from a non-sampling subsystem (e.g. the leader
+/// lock reporting Redis connection failures) with an explicit severity
+/// and message.
+///
+/// This reuses the exact same webhook transport as
+/// [`SysAlarmMonitor::fire_alert`] via [`emit_sys_alarm`], so operators
+/// have one alert channel and one payload shape regardless of which
+/// subsystem raised the alarm. The event is also logged at a level that
+/// matches `severity` so log-only deployments still see it.
+///
+/// `deduper` / `dedup_window` are optional: pass `Some` to rate limit a
+/// flapping condition (the caller owns the [`AlertDeduper`] so state
+/// persists across calls), or `None` to always emit.
+pub async fn emit_ad_hoc_alarm(
+    webhook_url: Option<&str>,
+    deduper: Option<&mut AlertDeduper>,
+    dedup_window: Duration,
+    severity: AlarmSeverity,
+    event: &'static str,
+    resource: &'static str,
+    message: impl Into<String>,
+) {
+    if let Some(deduper) = deduper {
+        if !deduper.should_emit(resource, Instant::now(), dedup_window) {
+            debug!(
+                resource,
+                event,
+                severity = severity.as_str(),
+                window_secs = dedup_window.as_secs(),
+                "Suppressing duplicate ad-hoc alarm inside dedup window"
+            );
+            return;
+        }
+    }
+
+    let message = message.into();
+    match severity {
+        AlarmSeverity::Critical => warn!(
+            resource,
+            event,
+            severity = severity.as_str(),
+            message = %message,
+            "Critical subsystem alarm"
+        ),
+        AlarmSeverity::Warning => warn!(
+            resource,
+            event,
+            severity = severity.as_str(),
+            message = %message,
+            "Subsystem alarm"
+        ),
+        AlarmSeverity::Info => info!(
+            resource,
+            event,
+            severity = severity.as_str(),
+            message = %message,
+            "Subsystem alarm"
+        ),
+    }
+
+    let payload = SysAlarmEvent {
+        event,
+        resource,
+        value_percent: 0.0,
+        threshold_percent: 0.0,
+        process_memory_bytes: 0,
+        total_memory_bytes: 0,
+        pid: std::process::id(),
+        node_id: std::env::var(ENV_INSTANCE_ID)
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|s| !s.trim().is_empty()),
+        timestamp: chrono::Utc::now(),
+        severity,
+        message: Some(message),
+    };
+
+    emit_sys_alarm(webhook_url, &payload).await;
+}
+
+/// POST a [`SysAlarmEvent`] to the configured webhook, using the same
+/// transport contract as [`SysAlarmMonitor`], and degrade to log-only
+/// when no webhook URL is configured.
+///
+/// Factored out of [`SysAlarmMonitor::fire_alert`] so non-resource
+/// subsystems — for example the fee collector's bounded-retry
+/// dead-letter path — can raise alarms through the exact same
+/// [`SysAlarmConfig`] / webhook machinery instead of standing up a
+/// second monitor or a parallel alert channel.
+pub async fn emit_sys_alarm(webhook_url: Option<&str>, payload: &SysAlarmEvent) {
+    let Some(url) = webhook_url else {
+        return;
+    };
+
+    let client = match Client::builder().timeout(WEBHOOK_TIMEOUT).build() {
+        Ok(client) => client,
+        Err(err) => {
+            warn!(error = %err, "Failed to construct HTTP client for sysalarm webhook");
+            return;
+        }
+    };
+
+    match client.post(url).json(payload).send().await {
+        Ok(response) if response.status().is_success() => {}
+        Ok(response) => {
+            warn!(
+                status = response.status().as_u16(),
+                url, "Sysalarm webhook returned non-success status"
+            );
+        }
+        Err(err) => {
+            warn!(error = %err, url, "Failed to POST sysalarm webhook");
+        }
+    }
+}
+
+/// Raise a `Critical`-severity [`SysAlarmEvent`] from a non-resource-monitor
+/// code path (worker-pool death-loops, poisoned mutexes, …).
+///
+/// Builds the payload once so callers such as `worker_pool.rs` and
+/// `simulation_service.rs` do not duplicate payload construction, logs it at
+/// `error!` level, and forwards it through [`emit_sys_alarm`] — which is a
+/// no-op beyond the log when no webhook URL is configured.
+///
+/// `event` and `resource` are `&'static str` so the payload stays cheap to
+/// build on a hot failure path; `detail` carries the human-readable context
+/// (e.g. `"consecutive_failures=12"`).
+pub async fn emit_critical_alarm(
+    webhook_url: Option<&str>,
+    event: &'static str,
+    resource: &'static str,
+    detail: &str,
+) {
+    error!(
+        event,
+        resource,
+        detail,
+        severity = "critical",
+        "Critical sysalarm raised"
+    );
+
+    let payload = SysAlarmEvent {
+        event,
+        resource,
+        severity: AlarmSeverity::Critical,
+        detail: detail.to_string(),
+        value_percent: 0.0,
+        threshold_percent: 0.0,
+        process_memory_bytes: 0,
+        total_memory_bytes: 0,
+        pid: std::process::id(),
+        node_id: std::env::var(ENV_INSTANCE_ID)
+            .ok()
+            .or_else(|| std::env::var("HOSTNAME").ok())
+            .filter(|s| !s.trim().is_empty()),
+        timestamp: chrono::Utc::now(),
+    };
+
+    emit_sys_alarm(webhook_url, &payload).await;
+}
+
+#[cfg(test)]
+#[allow(deprecated)] // `std::env::set_var`/`remove_var` are deprecated in 1.74+; tests serialise via ENV_LOCK.
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_uses_issue_592_values() {
+        let cfg = SysAlarmConfig::default();
+        assert!((cfg.threshold_percent - DEFAULT_THRESHOLD_PERCENT).abs() < f64::EPSILON);
+        assert_eq!(cfg.interval, Duration::from_secs(DEFAULT_INTERVAL_SECS));
+        assert!(cfg.enabled);
+        assert!(cfg.webhook_url.is_none());
+        // Issue #24: the deduplication window is measured in seconds, not
+        // hardcoded inside the sampling loop.
+        assert_eq!(
+            cfg.dedup_window,
+            Duration::from_secs(DEFAULT_DEDUP_WINDOW_SECS)
+        );
+    }
+
+    // ── Alert deduplication window (issue #24) ─────────────────────────────
+
+    #[test]
+    fn dedup_window_builder_overrides_the_default() {
+        let cfg = SysAlarmConfig::default().with_dedup_window_secs(5);
+        assert_eq!(cfg.dedup_window, Duration::from_secs(5));
+
+        let cfg = cfg.with_dedup_window(Duration::from_millis(250));
+        assert_eq!(cfg.dedup_window, Duration::from_millis(250));
+    }
+
+    #[test]
+    fn alert_deduper_emits_the_first_event_for_a_resource() {
+        let mut deduper = AlertDeduper::new();
+        let now = Instant::now();
+        assert!(deduper.should_emit(RESOURCE_CPU, now, Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn alert_deduper_suppresses_repeats_inside_the_window() {
+        let mut deduper = AlertDeduper::new();
+        let window = Duration::from_secs(60);
+        let start = Instant::now();
+
+        assert!(deduper.should_emit(RESOURCE_CPU, start, window));
+        // A resource flapping around the threshold emits an edge transition
+        // every sample; only the first one inside the window is reported.
+        for elapsed in [10u64, 30, 59] {
+            assert!(!deduper.should_emit(
+                RESOURCE_CPU,
+                start + Duration::from_secs(elapsed),
+                window
+            ));
+        }
+    }
+
+    #[test]
+    fn alert_deduper_emits_again_once_the_window_elapsed() {
+        let mut deduper = AlertDeduper::new();
+        let window = Duration::from_secs(60);
+        let start = Instant::now();
+
+        assert!(deduper.should_emit(RESOURCE_MEMORY, start, window));
+        assert!(!deduper.should_emit(
+            RESOURCE_MEMORY,
+            start + Duration::from_secs(59),
+            window
+        ));
+        assert!(deduper.should_emit(
+            RESOURCE_MEMORY,
+            start + window,
+            window
+        ));
+    }
+
+    #[test]
+    fn alert_deduper_tracks_resources_independently() {
+        let mut deduper = AlertDeduper::new();
+        let window = Duration::from_secs(60);
+        let start = Instant::now();
+
+        assert!(deduper.should_emit(RESOURCE_CPU, start, window));
+        // A CPU alert must not silence the memory alarm.
+        assert!(deduper.should_emit(RESOURCE_MEMORY, start, window));
+        assert!(!deduper.should_emit(RESOURCE_CPU, start + Duration::from_secs(1), window));
+    }
+
+    #[test]
+    fn alert_deduper_zero_window_disables_rate_limiting() {
+        let mut deduper = AlertDeduper::new();
+        let start = Instant::now();
+
+        for _ in 0..5 {
+            assert!(deduper.should_emit(RESOURCE_CPU, start, Duration::ZERO));
+        }
+    }
+
+    #[test]
+    fn alert_deduper_remaining_reports_the_rest_of_the_window() {
+        let mut deduper = AlertDeduper::new();
+        let window = Duration::from_secs(60);
+        let start = Instant::now();
+
+        assert_eq!(deduper.remaining(RESOURCE_CPU, start, window), None);
+        assert!(deduper.should_emit(RESOURCE_CPU, start, window));
+        assert_eq!(
+            deduper.remaining(RESOURCE_CPU, start + Duration::from_secs(20), window),
+            Some(Duration::from_secs(40))
+        );
+        assert_eq!(
+            deduper.remaining(RESOURCE_CPU, start + window, window),
+            Some(Duration::ZERO)
+        );
+        // With rate limiting disabled nothing is ever throttled.
+        assert_eq!(deduper.remaining(RESOURCE_CPU, start, Duration::ZERO), None);
+    }
+
+    #[test]
+    fn breach_detector_starts_below() {
+        let detector = BreachDetector::new();
+        assert!(!detector.currently_above());
+    }
+
+    #[test]
+    fn breach_detector_emits_triggered_on_first_cross_up() {
+        let mut detector = BreachDetector::new();
+        assert_eq!(detector.observe(85.001, 85.0), Transition::Triggered);
+        assert!(detector.currently_above());
+    }
+
+    #[test]
+    fn breach_detector_emits_no_change_on_repeated_high_samples() {
+        let mut detector = BreachDetector::new();
+        assert_eq!(detector.observe(86.0, 85.0), Transition::Triggered);
+        for value in [86.0, 90.0, 99.99, 100.0, 250.0] {
+            assert_eq!(detector.observe(value, 85.0), Transition::NoChange);
+            assert!(
+                detector.currently_above(),
+                "detector flipped to below at value={value}"
+            );
+        }
+    }
+
+    #[test]
+    fn breach_detector_emits_resolved_on_cross_down() {
+        let mut detector = BreachDetector::new();
+        detector.observe(86.0, 85.0);
+        assert_eq!(detector.observe(84.999, 85.0), Transition::Resolved);
+        assert!(!detector.currently_above());
+    }
+
+    #[test]
+    fn breach_detector_boundary_value_counts_as_breach() {
+        // Spec wording is "exceeds 85 %". Triggering on `>= threshold`
+        // matches both phrasings and gives operators a heads-up half a
+        // sample earlier than a strict `>` interpretation would.
+        let mut detector = BreachDetector::new();
+        assert_eq!(detector.observe(85.0, 85.0), Transition::Triggered);
+    }
+
+    #[test]
+    fn breach_detector_requires_drop_then_recross_to_re_alert() {
+        let mut detector = BreachDetector::new();
+        detector.observe(90.0, 85.0);
+        detector.observe(40.0, 85.0);
+        assert_eq!(detector.observe(92.0, 85.0), Transition::Triggered);
+        // Same-side samples stay quiet.
+        assert_eq!(detector.observe(95.0, 85.0), Transition::NoChange);
+        // Drop.
+        assert_eq!(detector.observe(20.0, 85.0), Transition::Resolved);
+        // Recross.
+        assert_eq!(detector.observe(96.0, 85.0), Transition::Triggered);
+    }
+
+    #[test]
+    fn evaluator_tracks_cpu_and_memory_independently() {
+        let mut evaluator = SysAlarmEvaluator::new();
+        assert_eq!(evaluator.observe_cpu(95.0, 85.0), Transition::Triggered);
+        assert_eq!(evaluator.observe_memory(95.0, 85.0), Transition::Triggered);
+        assert!(evaluator.is_cpu_above());
+        assert!(evaluator.is_memory_above());
+
+        assert_eq!(evaluator.observe_cpu(40.0, 85.0), Transition::Resolved);
+        assert!(!evaluator.is_cpu_above());
+        // Memory still saturated — no second spike.
+        assert_eq!(evaluator.observe_memory(96.0, 85.0), Transition::NoChange);
+        assert!(evaluator.is_memory_above());
+    }
+
+    #[test]
+    fn evaluator_classifies_steady_high_load_as_no_change() {
+        let mut evaluator = SysAlarmEvaluator::new();
+        evaluator.observe_cpu(86.0, 85.0);
+        for _ in 0..100 {
+            assert_eq!(evaluator.observe_cpu(87.0, 85.0), Transition::NoChange);
+        }
+        assert_eq!(evaluator.observe_cpu(50.0, 85.0), Transition::Resolved);
+    }
+
+    #[test]
+    fn alarm_event_serializes_with_expected_keys() {
+        let event = SysAlarmEvent {
+            event: "threshold_breach",
+            resource: "cpu",
+            severity: AlarmSeverity::Warning,
+            detail: String::new(),
+            value_percent: 92.5,
+            threshold_percent: 85.0,
+            process_memory_bytes: 123_456_789,
+            total_memory_bytes: 16_000_000_000,
+            pid: 4242,
+            node_id: Some("node-a".to_string()),
+            timestamp: chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+            severity: AlarmSeverity::Warning,
+            message: None,
+        };
+        let json = serde_json::to_string(&event).expect("serialize");
+        assert!(json.contains("\"event\":\"threshold_breach\""));
+        assert!(json.contains("\"resource\":\"cpu\""));
+        assert!(json.contains("\"severity\":\"warning\""));
+        assert!(json.contains("\"value_percent\":92.5"));
+        assert!(json.contains("\"pid\":4242"));
+        assert!(json.contains("\"node_id\":\"node-a\""));
+        // Empty detail is omitted from the payload.
+        assert!(!json.contains("\"detail\""));
+    }
+
+    #[tokio::test]
+    async fn emit_critical_alarm_without_webhook_is_a_noop() {
+        // No URL configured: the helper must log and return without a
+        // network call (and without panicking).
+        emit_critical_alarm(
+            None,
+            "worker_pool_death_loop",
+            "worker_pool",
+            "consecutive_failures=12",
+        )
+        .await;
+    }
+
+    // ── Config-from-env tests ──────────────────────────────────────────
+    //
+    // Modifying process-global env from a parallel test process is
+    // unsafe in Rust 1.74+ so we serialise access via a static Mutex.
+    // The lock is leaked on purpose — the unit tests in this binary run
+    // in the same allocator and cleanup is unnecessary.
+
+    use std::sync::Mutex;
+    // Use OnceLock-free approach: a `static` `Mutex` initialised at
+    // compile time is available since Rust 1.63.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// RAII guard that restores every `Sky Moon Scope_ALARM_*` env value on
+    /// drop so a panic mid-test can't pollute later suites.
+    struct EnvRestore {
+        prev: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl EnvRestore {
+        fn capture(names: &'static [&'static str]) -> Self {
+            let prev = names
+                .iter()
+                .map(|name| (*name, std::env::var(name).ok()))
+                .collect::<Vec<_>>();
+            Self { prev }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            for (name, value) in self.prev.drain(..) {
+                match value {
+                    Some(v) => std::env::set_var(name, v),
+                    None => std::env::remove_var(name),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn config_from_env_reads_threshold_interval_and_webhook() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore =
+            EnvRestore::capture(&[ENV_THRESHOLD, ENV_INTERVAL, ENV_WEBHOOK, ENV_DISABLE]);
+
+        std::env::set_var(ENV_THRESHOLD, "92.5");
+        std::env::set_var(ENV_INTERVAL, "15");
+        std::env::set_var(ENV_WEBHOOK, "https://example.test/hook");
+        std::env::remove_var(ENV_DISABLE);
+
+        let cfg = SysAlarmConfig::from_env();
+        assert!((cfg.threshold_percent - 92.5).abs() < f64::EPSILON);
+        assert_eq!(cfg.interval, Duration::from_secs(15));
+        assert_eq!(
+            cfg.webhook_url.as_deref(),
+            Some("https://example.test/hook")
+        );
+        assert!(cfg.enabled);
+    }
+
+    #[test]
+    fn config_from_env_reads_dedup_window() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&[ENV_DEDUP_WINDOW]);
+
+        // Default when unset.
+        std::env::remove_var(ENV_DEDUP_WINDOW);
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(
+            cfg.dedup_window,
+            Duration::from_secs(DEFAULT_DEDUP_WINDOW_SECS)
+        );
+
+        // Explicit override.
+        std::env::set_var(ENV_DEDUP_WINDOW, "15");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(cfg.dedup_window, Duration::from_secs(15));
+
+        // Zero is a supported value: it switches rate limiting off.
+        std::env::set_var(ENV_DEDUP_WINDOW, "0");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(cfg.dedup_window, Duration::ZERO);
+
+        // Garbage is rejected and the previous value survives.
+        std::env::set_var(ENV_DEDUP_WINDOW, "sixty");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(
+            cfg.dedup_window,
+            Duration::from_secs(DEFAULT_DEDUP_WINDOW_SECS)
+        );
+
+        std::env::set_var(ENV_DEDUP_WINDOW, "  ");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(
+            cfg.dedup_window,
+            Duration::from_secs(DEFAULT_DEDUP_WINDOW_SECS)
+        );
+    }
+
+    #[test]
+    fn dedup_window_can_be_set_in_place() {
+        let mut cfg = SysAlarmConfig::default();
+        cfg.set_dedup_window_secs_from_str(" 45 ");
+        assert_eq!(cfg.dedup_window, Duration::from_secs(45));
+
+        cfg.set_dedup_window_secs_from_str("nope");
+        assert_eq!(cfg.dedup_window, Duration::from_secs(45));
+    }
+
+    #[test]
+    fn config_from_env_disables_when_env_says_so() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&[ENV_DISABLE]);
+
+        std::env::set_var(ENV_DISABLE, "1");
+        let cfg = SysAlarmConfig::from_env();
+        assert!(!cfg.enabled);
+
+        std::env::set_var(ENV_DISABLE, "true");
+        let cfg = SysAlarmConfig::from_env();
+        assert!(!cfg.enabled);
+
+        std::env::set_var(ENV_DISABLE, "no");
+        let cfg = SysAlarmConfig::from_env();
+        assert!(cfg.enabled);
+    }
+
+    #[test]
+    fn config_from_env_rejects_out_of_range_threshold() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&[ENV_THRESHOLD]);
+
+        std::env::set_var(ENV_THRESHOLD, "150");
+        let cfg = SysAlarmConfig::from_env();
+        assert!((cfg.threshold_percent - DEFAULT_THRESHOLD_PERCENT).abs() < f64::EPSILON);
+
+        std::env::set_var(ENV_THRESHOLD, "-5");
+        let cfg = SysAlarmConfig::from_env();
+        assert!((cfg.threshold_percent - DEFAULT_THRESHOLD_PERCENT).abs() < f64::EPSILON);
+
+        std::env::set_var(ENV_THRESHOLD, "garbage");
+        let cfg = SysAlarmConfig::from_env();
+        assert!((cfg.threshold_percent - DEFAULT_THRESHOLD_PERCENT).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn config_from_env_rejects_zero_or_garbage_interval() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&[ENV_INTERVAL]);
+
+        std::env::set_var(ENV_INTERVAL, "0");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(cfg.interval, Duration::from_secs(DEFAULT_INTERVAL_SECS));
+
+        std::env::set_var(ENV_INTERVAL, "garbage");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(cfg.interval, Duration::from_secs(DEFAULT_INTERVAL_SECS));
+
+        std::env::set_var(ENV_INTERVAL, "30");
+        let cfg = SysAlarmConfig::from_env();
+        assert_eq!(cfg.interval, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn config_from_env_treats_empty_webhook_as_none() {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = EnvRestore::capture(&[ENV_WEBHOOK]);
+
+        std::env::set_var(ENV_WEBHOOK, "");
+        let cfg = SysAlarmConfig::from_env();
+        assert!(cfg.webhook_url.is_none());
+
+        std::env::set_var(ENV_WEBHOOK, "    ");
+        let cfg = SysAlarmConfig::from_env();
+        assert!(cfg.webhook_url.is_none());
+
+        std::env::remove_var(ENV_WEBHOOK);
+        let cfg = SysAlarmConfig::from_env();
+        assert!(cfg.webhook_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn emit_sys_alarm_without_webhook_is_a_noop() {
+        let payload = SysAlarmEvent {
+            event: "fee_store_write_failed",
+            resource: "fee_collector",
+            severity: AlarmSeverity::Warning,
+            detail: String::new(),
+            value_percent: 5.0,
+            threshold_percent: 5.0,
+            process_memory_bytes: 3,
+            total_memory_bytes: 256,
+            pid: std::process::id(),
+            node_id: None,
+            timestamp: chrono::DateTime::from_timestamp(0, 0).unwrap(),
+            severity: AlarmSeverity::Warning,
+            message: None,
+        };
+
+        // No URL configured: the helper must return without attempting a
+        // network call (and without panicking).
+        emit_sys_alarm(None, &payload).await;
+    }
+}

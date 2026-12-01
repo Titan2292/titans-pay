@@ -1,0 +1,23 @@
+[package]
+name = "soroban-liquidity-pool-factory-contract"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+emergency_guard = { path = "../emergency_guard", default-features = false }
+soroban-sdk.workspace = true
+
+[dev-dependencies]
+soroban-sdk = { workspace = true, features = ["testutils"] }
+emergency_guard = { path = "../emergency_guard" }
+
+# We need the pool contract code for integration tests
+liquidity-pool-contract = { package = "liquidity_pool", path = "../liquidity_pool" }
+token-contract = { package = "soroban-token-contract", path = "../token" }
+
+[features]
+testutils = []
